@@ -1,0 +1,97 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
+venv/
+env/
+ENV/
+.venv/
+.env/
+env.bak/
+venv.bak/
+
+# Conda / pipenv / poetry
+conda-env/
+pipenv/
+poetry.lock
+poetry.toml
+
+# IDE / Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb
+
+# Data and models (adjust paths if different)
+data/
+raw/
+processed/
+checkpoints/
+runs/
+logs/
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.model
+*.zip
+*.tar.gz
+
+# Transformers / Hugging Face
+.huggingface/
+transformers_cache/
+cache/
+model_cache/
+
+# Config files that should not be committed
+*.local
+*.log
+*.tmp
+*.temp
+
+# Local config / secrets
+config.local.yaml
+config.local.json
+.env.local
+secret_*.py
+
+
+# Data files (datasets)
+data/
+
+# Python cache
+__pycache__/
+layers/__pycache__/
+
+# VSCode settings (optional)
+.vscode/
+
+# Virtual environments (if any)
+venv/
+.env
+*.txt
