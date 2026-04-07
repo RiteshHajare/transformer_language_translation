@@ -1,6 +1,7 @@
 # training/train.py
 
 import numpy as np
+import tqdm
 from training.loss      import cross_entropy_loss, cross_entropy_grad
 from training.scheduler import WarmupScheduler
 from training.optimizer import AdamOptimizer
@@ -10,47 +11,55 @@ EOS_token = 3
 PAD_token = 0
 
 
-def collect_params(encoder, decoder, emb_enc, emb_dec):
-    """
-    Collect all learnable weight matrices into one flat list.
-    Positional encoding has no params — excluded.
-    """
-    params = []
+# ──────────────────────────────────────────────────────────────────────────────
+# parameter-update helpers
+# ──────────────────────────────────────────────────────────────────────────────
 
-    # embedding weights
-    params.append(emb_enc.weight)
-    params.append(emb_dec.weight)
+def _clip(g, limit=1.0):
+    """Gradient clipping — applied per weight matrix."""
+    return np.clip(g, -limit, limit)
 
-    # encoder layers
-    for layer in encoder.layers:
-        params += [
-            layer.self_attn.WQ, layer.self_attn.WK,
-            layer.self_attn.WV, layer.self_attn.WO
-        ]
-        params += [layer.add_norm_1.norm.gamma, layer.add_norm_1.norm.beta]
-        params += [layer.add_norm_2.norm.gamma, layer.add_norm_2.norm.beta]
-        params += [layer.ffn.W1, layer.ffn.b1, layer.ffn.W2, layer.ffn.b2]
 
-    # decoder layers
-    for layer in decoder.layers:
-        params += [
-            layer.self_attn.WQ,  layer.self_attn.WK,
-            layer.self_attn.WV,  layer.self_attn.WO
-        ]
-        params += [
-            layer.cross_attn.WQ, layer.cross_attn.WK,
-            layer.cross_attn.WV, layer.cross_attn.WO
-        ]
-        params += [layer.add_norm_1.norm.gamma, layer.add_norm_1.norm.beta]
-        params += [layer.add_norm_2.norm.gamma, layer.add_norm_2.norm.beta]
-        params += [layer.add_norm_3.norm.gamma, layer.add_norm_3.norm.beta]
-        params += [layer.ffn.W1, layer.ffn.b1, layer.ffn.W2, layer.ffn.b2]
+def _update_mha(opt, mha, lr):
+    """Update all four weight matrices of a MultiHeadAttention block."""
+    for key, param in [('WQ', mha.WQ), ('WK', mha.WK),
+                       ('WV', mha.WV), ('WO', mha.WO)]:
+        opt.update(param, _clip(mha._grads[key]), lr)
 
-    # output projection
-    params.append(decoder.output_projection)
 
-    return params
+def _update_add_norm(opt, an, lr):
+    """Update gamma and beta of an AddAndNorm block."""
+    opt.update(an.norm.gamma, _clip(an.norm._grads['gamma']), lr)
+    opt.update(an.norm.beta,  _clip(an.norm._grads['beta']),  lr)
 
+
+def _update_ffn(opt, ffn, lr):
+    """Update W1, b1, W2, b2 of a FeedForward block."""
+    opt.update(ffn.W1, _clip(ffn._grads['W1']), lr)
+    opt.update(ffn.b1, _clip(ffn._grads['b1']), lr)
+    opt.update(ffn.W2, _clip(ffn._grads['W2']), lr)
+    opt.update(ffn.b2, _clip(ffn._grads['b2']), lr)
+
+
+def _update_encoder_layer(opt, layer, lr):
+    _update_mha(opt, layer.self_attn,  lr)
+    _update_add_norm(opt, layer.add_norm_1, lr)
+    _update_add_norm(opt, layer.add_norm_2, lr)
+    _update_ffn(opt, layer.ffn, lr)
+
+
+def _update_decoder_layer(opt, layer, lr):
+    _update_mha(opt, layer.self_attn,   lr)
+    _update_mha(opt, layer.cross_attn,  lr)
+    _update_add_norm(opt, layer.add_norm_1, lr)
+    _update_add_norm(opt, layer.add_norm_2, lr)
+    _update_add_norm(opt, layer.add_norm_3, lr)
+    _update_ffn(opt, layer.ffn, lr)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# training loop
+# ──────────────────────────────────────────────────────────────────────────────
 
 def train(pairs, input_lang, output_lang,
           encoder, decoder, emb_enc, emb_dec,
@@ -64,7 +73,7 @@ def train(pairs, input_lang, output_lang,
 
     PAD_ID = PAD_token
 
-    for epoch in range(config.epochs):
+    for epoch in tqdm.tqdm(range(config.epochs)):
 
         total_loss    = 0.0
         total_correct = 0
@@ -78,7 +87,9 @@ def train(pairs, input_lang, output_lang,
         idx = 0
         while idx < len(pairs):
 
-            # ── STEP 1: build batch ──
+            # ──────────────────────────────────────────────────────────
+            # STEP 1: build batch
+            # ──────────────────────────────────────────────────────────
             batch_size = min(config.batch_size, len(pairs) - idx)
             batch      = pairs[idx:idx + batch_size]
             idx       += batch_size
@@ -87,9 +98,8 @@ def train(pairs, input_lang, output_lang,
                 max(len(p[0].split()) for p in batch),
                 config.max_seq_len
             )
-            # +2 to make room for SOS and EOS tokens
             max_len_tgt = min(
-                max(len(p[1].split()) for p in batch) + 2,
+                max(len(p[1].split()) for p in batch) + 2,   # +2 for SOS/EOS
                 config.max_seq_len
             )
 
@@ -99,144 +109,160 @@ def train(pairs, input_lang, output_lang,
             output_lang_mask  = []
 
             for p in batch:
-                # source — no SOS/EOS needed on encoder side
                 src_ids = [
                     input_lang.word2index.get(w, input_lang.word2index['UNK'])
                     for w in p[0].split()
                 ][:max_len_src]
 
-                # target — prepend SOS, append EOS, then truncate
-                # result: [SOS, w1, w2, w3, EOS]
                 tgt_ids = (
-                    [SOS_token] +
-                    [output_lang.word2index.get(w, output_lang.word2index['UNK'])
-                     for w in p[1].split()] +
-                    [EOS_token]
+                    [SOS_token]
+                    + [output_lang.word2index.get(w, output_lang.word2index['UNK'])
+                       for w in p[1].split()]
+                    + [EOS_token]
                 )[:max_len_tgt]
 
-                # pad both to their respective max lengths
                 src_pad = src_ids + [PAD_ID] * (max_len_src - len(src_ids))
                 tgt_pad = tgt_ids + [PAD_ID] * (max_len_tgt - len(tgt_ids))
 
                 input_lang_batch.append(src_pad)
                 output_lang_batch.append(tgt_pad)
-                # output_lang_batch row: [SOS, w1, w2, w3, EOS, PAD, PAD]
 
-                src_len = len(src_ids)
-                tgt_len = len(tgt_ids)
-                input_lang_mask.append( [1]*src_len + [0]*(max_len_src - src_len))
-                output_lang_mask.append([1]*tgt_len + [0]*(max_len_tgt - tgt_len))
+                input_lang_mask.append( [1]*len(src_ids) + [0]*(max_len_src - len(src_ids)))
+                output_lang_mask.append([1]*len(tgt_ids) + [0]*(max_len_tgt - len(tgt_ids)))
 
             input_lang_batch  = np.array(input_lang_batch,  dtype=np.int32)
             output_lang_batch = np.array(output_lang_batch, dtype=np.int32)
             input_lang_mask   = np.array(input_lang_mask,   dtype=np.float32)
             output_lang_mask  = np.array(output_lang_mask,  dtype=np.float32)
 
-            # ── STEP 2: split target BEFORE anything else ──
-            #
-            # output_lang_batch: [SOS, w1, w2, w3, EOS, PAD]
-            #
-            # decoder_input — drop last token (EOS or last PAD):
-            #   [SOS, w1, w2, w3, PAD]
-            #   this is what the decoder receives as input
-            #
-            # labels — drop first token (SOS):
-            #   [w1, w2, w3, EOS, PAD]
-            #   this is what the decoder must predict at each position
-            #
-            # alignment:
-            #   decoder sees SOS    → must predict w1
-            #   decoder sees w1     → must predict w2
-            #   decoder sees w2     → must predict w3
-            #   decoder sees w3     → must predict EOS
-            #
-            decoder_input = output_lang_batch[:, :-1]   # (batch, tgt_seq_len-1)
-            labels        = output_lang_batch[:, 1:]    # (batch, tgt_seq_len-1)
+            # ──────────────────────────────────────────────────────────
+            # STEP 2: teacher-forced target split
+            # output_lang_batch row: [SOS, w1, w2, ..., EOS, PAD...]
+            # decoder_input:        [SOS, w1, w2, ..., PAD]   (drop last)
+            # labels:               [w1,  w2, ..., EOS, PAD]  (drop first)
+            # ──────────────────────────────────────────────────────────
+            decoder_input = output_lang_batch[:, :-1]   # (B, T-1)
+            labels        = output_lang_batch[:, 1:]    # (B, T-1)
 
-            # ── STEP 3: build masks ──
-
-            # source padding mask — True where PAD in source
-            # shape: (batch, 1, 1, src_seq_len)
-            src_mask = (input_lang_mask == 0)[:, np.newaxis, np.newaxis, :]
-
-            # target padding mask — built from decoder_input, NOT output_lang_batch
-            # shape: (batch, 1, 1, tgt_seq_len-1)
+            # ──────────────────────────────────────────────────────────
+            # STEP 3: build masks
+            # ──────────────────────────────────────────────────────────
+            src_mask     = (input_lang_mask == 0)[:, np.newaxis, np.newaxis, :]
             tgt_pad_mask = (decoder_input == PAD_ID)[:, np.newaxis, np.newaxis, :]
 
-            # causal mask — prevents decoder from seeing future positions
-            # shape: (batch, 1, tgt_seq_len-1, tgt_seq_len-1)
             tgt_seq_len = decoder_input.shape[1]
             causal_mask = np.triu(
                 np.ones((tgt_seq_len, tgt_seq_len), dtype=bool), k=1
             )[np.newaxis, np.newaxis, :, :]
             causal_mask = np.broadcast_to(
-                causal_mask,
-                (batch_size, 1, tgt_seq_len, tgt_seq_len)
+                causal_mask, (batch_size, 1, tgt_seq_len, tgt_seq_len)
             ).copy()
 
-            # combine: block position if PAD OR if future token
             tgt_mask = tgt_pad_mask | causal_mask
-            # shape: (batch, 1, tgt_seq_len-1, tgt_seq_len-1)
 
-            # ── STEP 4: forward pass ──
+            # ──────────────────────────────────────────────────────────
+            # STEP 4: forward pass
+            # ──────────────────────────────────────────────────────────
 
-            # encoder side — full source sentence
+            # encoder side
             input_emb  = pos_enc_enc.forward(
-                emb_enc.forward(input_lang_batch),   # (batch, src_len)
-                training=True
-            )   # (batch, src_len, d_model)
+                emb_enc.forward(input_lang_batch), training=True
+            )   # (B, src_len, d_model)
 
-            # decoder side — decoder_input (shifted right, starts with SOS)
+            enc_output = encoder.forward(input_emb, src_mask, training=True)
+            # (B, src_len, d_model)
+
+            # decoder side
             output_emb = pos_enc_dec.forward(
-                emb_dec.forward(decoder_input),      # (batch, tgt_len-1)
-                training=True
-            )   # (batch, tgt_len-1, d_model)
+                emb_dec.forward(decoder_input), training=True
+            )   # (B, T-1, d_model)
 
-            # encode source
-            enc_output = encoder.forward(
-                input_emb, src_mask, training=True
-            )   # (batch, src_len, d_model)
-
-            # decode — Q from decoder, K/V from encoder
             logits, _ = decoder.forward(
-                output_emb, enc_output,
-                src_mask, tgt_mask,
-                training=True
-            )   # (batch, tgt_len-1, vocab_size)
+                output_emb, enc_output, src_mask, tgt_mask, training=True
+            )   # (B, T-1, vocab_size)
 
-            # ── STEP 5: loss ──
-            # logits and labels are already aligned — no further slicing needed
-            # logits[b, t, :] = scores for position t
-            # labels[b, t]    = correct token at position t
+            # ──────────────────────────────────────────────────────────
+            # STEP 5: loss
+            # ──────────────────────────────────────────────────────────
             loss, n_correct, n_total = cross_entropy_loss(
                 logits, labels,
-                pad_id=PAD_ID,
-                label_smoothing=config.label_smoothing
+                pad_id         = PAD_ID,
+                label_smoothing = config.label_smoothing
             )
 
-            # ── STEP 6: backward pass ──
-            # gradient of loss w.r.t. logits
+            # ──────────────────────────────────────────────────────────
+            # STEP 6: gradient of loss w.r.t. logits
+            # ──────────────────────────────────────────────────────────
             grad_logits = cross_entropy_grad(
                 logits, labels,
-                pad_id=PAD_ID,
-                label_smoothing=config.label_smoothing
-            )   # (batch, tgt_len-1, vocab_size)
+                pad_id          = PAD_ID,
+                label_smoothing = config.label_smoothing
+            )   # (B, T-1, vocab_size)
 
-            # gradient w.r.t. output projection
-            # logits = output_emb · output_projection
-            # dL/d_output_projection = output_emb^T · grad_logits
-            # output_emb: (batch, tgt_len-1, d_model)
-            # grad_logits: (batch, tgt_len-1, vocab_size)
-            # result: (d_model, vocab_size)
-            grad_output_proj = np.einsum(
-                'bsd,bsv->dv',
-                output_emb,
-                grad_logits
+            # ──────────────────────────────────────────────────────────
+            # STEP 7: get current learning rate
+            # ──────────────────────────────────────────────────────────
+            lr = scheduler.step()
+
+            # ──────────────────────────────────────────────────────────
+            # STEP 8: backward through decoder
+            # ──────────────────────────────────────────────────────────
+            # Decoder.backward() handles:
+            #   • output_projection gradient
+            #   • reversed loop through all DecoderLayers
+            # Returns gradient w.r.t. decoder input (output_emb)
+            # and accumulated gradient w.r.t. enc_output.
+            d_output_emb, grad_enc_output = decoder.backward(grad_logits)
+            # d_output_emb  : (B, T-1, d_model)
+            # grad_enc_output: (B, src_len, d_model)
+
+            # update output projection
+            optimizer.update(
+                decoder.output_projection,
+                _clip(decoder._grads['output_projection']),
+                lr
             )
 
-            # ── STEP 7: update learning rate and weights ──
-            lr = scheduler.step()
-            optimizer.update(decoder.output_projection, grad_output_proj, lr)
+            # update all decoder layer weights
+            for layer in decoder.layers:
+                _update_decoder_layer(optimizer, layer, lr)
+
+            # ──────────────────────────────────────────────────────────
+            # STEP 9: backward through decoder positional encoding
+            #         and decoder embedding
+            # ──────────────────────────────────────────────────────────
+            d_dec_emb = pos_enc_dec.backward(d_output_emb)   # (B, T-1, d_model)
+
+            emb_dec.backward(decoder_input, d_dec_emb)
+            optimizer.update(
+                emb_dec.embedding_matrix,
+                _clip(emb_dec.dembedding_matrix),
+                lr
+            )
+
+            # ──────────────────────────────────────────────────────────
+            # STEP 10: backward through encoder
+            # ──────────────────────────────────────────────────────────
+            # Encoder.backward() runs the reversed loop over EncoderLayers.
+            # Returns gradient w.r.t. encoder input (input_emb).
+            d_input_emb = encoder.backward(grad_enc_output)  # (B, src_len, d_model)
+
+            # update all encoder layer weights
+            for layer in encoder.layers:
+                _update_encoder_layer(optimizer, layer, lr)
+
+            # ──────────────────────────────────────────────────────────
+            # STEP 11: backward through encoder positional encoding
+            #          and encoder embedding
+            # ──────────────────────────────────────────────────────────
+            d_enc_emb = pos_enc_enc.backward(d_input_emb)    # (B, src_len, d_model)
+
+            emb_enc.backward(input_lang_batch, d_enc_emb)
+            optimizer.update(
+                emb_enc.embedding_matrix,
+                _clip(emb_enc.dembedding_matrix),
+                lr
+            )
 
             # accumulate metrics
             total_loss    += loss

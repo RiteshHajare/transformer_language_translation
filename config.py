@@ -17,7 +17,7 @@ class Config:
     batch_size  = 32
 
     # Training
-    epochs      = 20
+    epochs      = 250
     warmup_steps = 4000
     label_smoothing = 0.1
 

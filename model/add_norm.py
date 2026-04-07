@@ -5,61 +5,109 @@ import numpy as np
 
 class LayerNorm:
     """
-    Normalizes each token's vector independently across d_model dimensions.
-    Has two learnable parameters: gamma (scale) and beta (shift).
-    Initialized as gamma=1, beta=0 → identity transform at start of training.
+    Normalizes each token vector across d_model dimensions.
+    Learnable gamma (scale) and beta (shift), both shape (d_model,).
+
+    Backward implements the closed-form gradient through population-std norm:
+
+        dx = (1 / (N * sigma)) * (N * dx_hat
+                                   - sum(dx_hat)
+                                   - x_hat * sum(dx_hat * x_hat))
+
+    where sigma = std + eps  and  N = d_model.
     """
 
     def __init__(self, d_model, eps=1e-6):
-        self.eps   = eps
+        self.eps     = eps
         self.d_model = d_model
 
-        # learnable parameters — same shape as one token vector
-        # gamma=1 means "don't scale yet", beta=0 means "don't shift yet"
-        # model learns to adjust these during training
         self.gamma = np.ones(d_model,  dtype=np.float32)  # (d_model,)
         self.beta  = np.zeros(d_model, dtype=np.float32)  # (d_model,)
 
+        self._cache = {}
+        self._grads = {}
+
+    # ------------------------------------------------------------------
+    # forward
+    # ------------------------------------------------------------------
     def forward(self, x):
         """
-        Args:
-            x: (batch, seq_len, d_model)
-
-        Returns:
-            (batch, seq_len, d_model) — same shape, normalized
+        x   : (batch, seq_len, d_model)
+        out : (batch, seq_len, d_model)
         """
-        # compute mean and std across d_model dimension (axis=-1)
-        # keepdims=True so shapes broadcast correctly
-        mean = np.mean(x, axis=-1, keepdims=True)   # (batch, seq, 1)
-        std  = np.std( x, axis=-1, keepdims=True)   # (batch, seq, 1)
+        mean  = np.mean(x, axis=-1, keepdims=True)   # (B, S, 1)
+        std   = np.std( x, axis=-1, keepdims=True)   # (B, S, 1)  — population std
+        x_norm = (x - mean) / (std + self.eps)       # (B, S, D)
 
-        # normalize — each token vector becomes mean=0, std=1
-        x_norm = (x - mean) / (std + self.eps)      # (batch, seq, d_model)
+        # cache what backward needs
+        self._cache = {'x_norm': x_norm, 'std': std}
 
-        # scale and shift with learned parameters
-        # gamma, beta shape (d_model,) broadcasts over (batch, seq, d_model)
-        return self.gamma * x_norm + self.beta       # (batch, seq, d_model)
+        return self.gamma * x_norm + self.beta        # (B, S, D)
+
+    # ------------------------------------------------------------------
+    # backward
+    # ------------------------------------------------------------------
+    def backward(self, d_out):
+        """
+        d_out : (batch, seq_len, d_model)  — upstream gradient
+
+        Returns gradient w.r.t. the input x  (same shape as x).
+        Stores d_gamma, d_beta in self._grads.
+        """
+        x_norm = self._cache['x_norm']   # (B, S, D)
+        std    = self._cache['std']      # (B, S, 1)
+        N      = d_out.shape[-1]         # d_model
+
+        # gradients for learnable params — sum over batch and sequence
+        d_gamma = np.sum(d_out * x_norm, axis=(0, 1))  # (D,)
+        d_beta  = np.sum(d_out,          axis=(0, 1))  # (D,)
+        self._grads = {'gamma': d_gamma, 'beta': d_beta}
+
+        # gradient through normalization
+        d_x_norm = d_out * self.gamma                  # (B, S, D)
+
+        d_x = (1.0 / (N * (std + self.eps))) * (
+            N * d_x_norm
+            - np.sum(d_x_norm,          axis=-1, keepdims=True)
+            - x_norm * np.sum(d_x_norm * x_norm, axis=-1, keepdims=True)
+        )   # (B, S, D)
+
+        return d_x
 
 
 class AddAndNorm:
     """
-    Wraps LayerNorm with the residual (skip) connection.
-    Applied after EVERY sublayer (attention or FFN).
-    output = LayerNorm(x + Sublayer(x))
+    Residual connection followed by layer normalisation.
+    output = LayerNorm(x + sublayer_output)
+
+    Backward: gradient flows back through LayerNorm into both
+    the residual path (x) and the sublayer path equally.
     """
 
     def __init__(self, d_model):
         self.norm = LayerNorm(d_model)
 
+    # ------------------------------------------------------------------
+    # forward
+    # ------------------------------------------------------------------
     def forward(self, x, sublayer_output):
         """
-        Args:
-            x               : (batch, seq, d_model) — original input BEFORE sublayer
-            sublayer_output : (batch, seq, d_model) — output of attention or FFN
-
-        Returns:
-            (batch, seq, d_model)
+        x               : (B, S, D) — input before sublayer (residual)
+        sublayer_output : (B, S, D) — attention or FFN output
+        Returns         : (B, S, D)
         """
-        # add original input to sublayer output (residual connection)
-        # then normalize the result
         return self.norm.forward(x + sublayer_output)
+
+    # ------------------------------------------------------------------
+    # backward
+    # ------------------------------------------------------------------
+    def backward(self, d_out):
+        """
+        d_out : (B, S, D)  — upstream gradient
+
+        Returns (d_x, d_sublayer_output).
+        Both are the same array because the residual connection
+        sends the same gradient to both branches.
+        """
+        d_sum = self.norm.backward(d_out)  # gradient w.r.t. (x + sublayer_output)
+        return d_sum, d_sum                # d_x,  d_sublayer_output

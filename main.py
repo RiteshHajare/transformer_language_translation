@@ -6,6 +6,7 @@ from model.attention import MultiHeadAttention
 from model.encoder_layer import Encoder
 from model.decoder_layer import Decoder
 from training.train            import train
+from inference.demo import demo
 
 # from model import lstm_encoder
 # from model import lstm_decoder
@@ -46,6 +47,14 @@ decoder = Decoder(
 train(pairs, input_lang, output_lang,
       encoder, decoder, emb_enc, emb_dec,
       pos_enc_enc, pos_enc_dec, config.cfg)
+
+demo(
+    input_lang, output_lang,
+    encoder, decoder,
+    emb_enc, emb_dec,
+    pos_enc_enc, pos_enc_dec,
+    config.cfg,
+)
 
 # idx = 0
 # while idx<len(pairs):
