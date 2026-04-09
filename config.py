@@ -1,5 +1,5 @@
 # config.py
-import torch
+from backend import GPU_AVAILABLE
 
 class Config:
     # Model
@@ -22,7 +22,6 @@ class Config:
     label_smoothing = 0.1
 
     # Hardware
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    use_amp = True          # mixed precision for 6GB GPU
+    gpu_available = GPU_AVAILABLE
 
 cfg = Config()
