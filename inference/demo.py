@@ -187,12 +187,12 @@ def demo(
     test_pairs = [
        ("her parents love me ",        "Ses parents m adorent "),
         ("her bicycle is blue ",        "Sa bicyclette est bleue "),
-        # ("she is beautiful .",           "Elle est belle ."),
-        # ("we are happy .",               "Nous sommes heureux ."),
-        # ("he runs every day .",          "Il court chaque jour ."),
-        # ("i love you .",                 "Je t aime ."),
-        # ("She reads a book .",           "Elle lit un livre ."),
-        # ("The dog is big .",             "Le chien est grand ."),
+        ("i want to laugh",           "je veux rire"),
+        ("ronald and mary are married",     "ronald et mary sont mariés"),
+        ("he runs every day .",          "Il court chaque jour ."),
+        ("i love you .",                 "Je t aime ."),
+        ("She reads a book .",           "Elle lit un livre ."),
+        ("The dog is big .",             "Le chien est grand ."),
     ]
 
     evaluate(
